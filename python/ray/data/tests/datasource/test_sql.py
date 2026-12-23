@@ -1,14 +1,20 @@
+import datetime
+import decimal
+import math
 import sqlite3
 import tempfile
-from typing import Generator
+from typing import Any, Generator
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
 import ray
 from ray.data._internal.datasource.sql_datasink import SQLDatasink
 from ray.data._internal.execution.interfaces import TaskContext
+from ray.data.block import Block, BlockAccessor
+from ray.data.extensions import ArrowTensorArray, TensorArray
 from ray.tests.conftest import *  # noqa  # noqa
 
 
@@ -376,6 +382,159 @@ def test_write_sql_batch_size(temp_database: str, kwargs, expected_rows_per_call
     with sqlite3.connect(temp_database) as db:
         assert db.execute("SELECT * FROM test ORDER BY id").fetchall() == [
             (i,) for i in range(300)
+        ]
+
+
+_TIMESTAMP = datetime.datetime(2026, 1, 2, 3, 4, 5, 678901)
+
+
+def _arrow_block() -> pa.Table:
+    return pa.table(
+        {
+            "int": pa.array([1, None, 2**62]),
+            "uint64": pa.array([1, None, 2**64 - 1], pa.uint64()),
+            "float": pa.array([1.5, None, float("nan")]),
+            "bool": pa.array([True, None, False]),
+            "string": pa.array(["a", None, ""]),
+            "binary": pa.array([b"a", None, b""]),
+            "decimal": pa.array([decimal.Decimal("1.10"), None, decimal.Decimal(-2)]),
+            "date": pa.array([_TIMESTAMP.date(), None, _TIMESTAMP.date()]),
+            "time": pa.array([_TIMESTAMP.time(), None, _TIMESTAMP.time()]),
+            "timestamp_us": pa.array([_TIMESTAMP, None, _TIMESTAMP]),
+            "timestamp_ns": pa.array(
+                [_TIMESTAMP, None, _TIMESTAMP], pa.timestamp("ns")
+            ),
+            "timestamp_tz": pa.array(
+                [_TIMESTAMP, None, _TIMESTAMP], pa.timestamp("us", tz="Europe/Berlin")
+            ),
+            "duration": pa.array([datetime.timedelta(seconds=1), None, None]),
+            "list": pa.array([[1, 2], None, []]),
+            "struct": pa.array([{"a": 1}, None, {"a": None}]),
+            "dictionary": pa.array(["a", None, "b"]).dictionary_encode(),
+            "null": pa.nulls(3),
+            "tensor": ArrowTensorArray.from_numpy(np.arange(12.0).reshape(3, 2, 2)),
+        }
+    )
+
+
+def _pandas_block() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "int": np.array([1, 2, 2**62]),
+            "uint64": np.array([1, 2, 2**64 - 1], np.uint64),
+            "float32": np.array([1.5, np.nan, 3], np.float32),
+            "float64": np.array([1.5, np.nan, 3]),
+            "bool": [True, False, True],
+            "string": ["a", None, ""],
+            "bytes": [b"a", None, b""],
+            "nullable_int": pd.array([1, None, 3], dtype="Int64"),
+            "nullable_float": pd.array([1.5, None, np.nan], dtype="Float64"),
+            "arrow_int": pd.array([1, None, 3], dtype="int64[pyarrow]"),
+            "datetime": pd.to_datetime([_TIMESTAMP, None, _TIMESTAMP]),
+            "datetime_tz": pd.to_datetime([_TIMESTAMP, None, _TIMESTAMP]).tz_localize(
+                "Europe/Berlin"
+            ),
+            "timedelta": pd.to_timedelta([1, None, 3], unit="s"),
+            "categorical": pd.Categorical(["a", None, "b"]),
+            "decimal": [decimal.Decimal("1.10"), None, decimal.Decimal(-2)],
+            "date": [_TIMESTAMP.date(), None, _TIMESTAMP.date()],
+            # NumPy scalars in an object column are unwrapped one by one.
+            "numpy_scalars": pd.Series(
+                [np.int64(1), np.float32(2.5), np.datetime64(_TIMESTAMP, "ns")],
+                dtype=object,
+            ),
+            "mixed": pd.Series([1, "a", None], dtype=object),
+            "list": [[1, 2], None, []],
+            "tensor": TensorArray(np.arange(12.0).reshape(3, 2, 2)),
+        }
+    )
+
+
+def _same_value(actual: Any, expected: Any) -> bool:
+    """Return whether two values have the same type and the same contents."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, np.ndarray):
+        return actual.dtype == expected.dtype and np.array_equal(actual, expected)
+    if isinstance(actual, (list, tuple)):
+        return len(actual) == len(expected) and all(
+            _same_value(a, e) for a, e in zip(actual, expected)
+        )
+    if isinstance(actual, dict):
+        return list(actual) == list(expected) and all(
+            _same_value(actual[key], expected[key]) for key in actual
+        )
+    # Singletons such as ``None``, ``NaT`` and ``NA``, or two NaNs.
+    if actual is expected or (
+        isinstance(actual, float) and math.isnan(actual) and math.isnan(expected)
+    ):
+        return True
+    return actual == expected
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(_arrow_block(), id="arrow"),
+        pytest.param(
+            pa.concat_tables([_arrow_block().slice(0, 1), _arrow_block().slice(1)]),
+            id="arrow_chunked",
+        ),
+        pytest.param(_pandas_block(), id="pandas"),
+        # A block whose index doesn't start at zero.
+        pytest.param(_pandas_block().iloc[1:], id="pandas_sliced"),
+    ],
+)
+def test_write_sql_passes_row_values(block: Block):
+    # Every value passed to the driver has the type and contents of the value
+    # at that cell of the block's rows.
+    rows = list(BlockAccessor.for_block(block).iter_rows(public_row_format=False))
+    expected = [tuple(row[name] for name in row) for row in rows]
+    written = []
+
+    class RecordingCursor(sqlite3.Cursor):
+        def executemany(self, sql, values):
+            written.extend(values)
+            return self
+
+    class RecordingConnection:
+        def __init__(self):
+            self._connection = sqlite3.connect(":memory:")
+
+        def cursor(self):
+            return self._connection.cursor(RecordingCursor)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    # A batch size of 2 splits the block, so the last call has a remainder.
+    sink = SQLDatasink("", RecordingConnection, column_names=None, batch_size=2)
+    sink.write([block], TaskContext(task_idx=0, op_name="Write"))
+
+    assert _same_value(written, expected)
+
+
+def test_write_sql_pandas_block(temp_database: str):
+    with sqlite3.connect(temp_database) as db:
+        db.execute("CREATE TABLE test(string, number, missing)")
+    block = pd.DataFrame(
+        {
+            "string": [str(i) for i in range(300)],
+            "number": np.arange(300) / 2,
+            "missing": [None] * 300,
+        }
+    )
+
+    sink = SQLDatasink(
+        "INSERT INTO test VALUES(?, ?, ?)",
+        lambda: sqlite3.connect(temp_database),
+        column_names=None,
+    )
+    sink.write([block], TaskContext(task_idx=0, op_name="Write"))
+
+    with sqlite3.connect(temp_database) as db:
+        assert db.execute("SELECT * FROM test ORDER BY number").fetchall() == [
+            (str(i), i / 2, None) for i in range(300)
         ]
 
 

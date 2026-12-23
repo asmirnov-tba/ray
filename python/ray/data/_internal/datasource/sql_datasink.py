@@ -1,5 +1,8 @@
 import numbers
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Optional, Tuple, cast
+
+import numpy as np
+import pyarrow as pa
 
 from ray.data._internal.datasource.sql_datasource import Connection, _connect
 from ray.data._internal.execution.interfaces import TaskContext
@@ -7,7 +10,47 @@ from ray.data.block import Block, BlockAccessor
 from ray.data.datasource.datasink import Datasink, WriteResult
 
 if TYPE_CHECKING:
+    import pandas as pd
+
     from ray.data._internal.table_block import TableBlockAccessor
+
+
+def _rows_from_columns(block: Block, column_names: List[str]) -> List[Tuple[Any, ...]]:
+    """Return the rows of ``block`` as tuples of the values of ``column_names``.
+
+    Each value is the one that ``ArrowRow`` or ``PandasRow`` returns for that
+    cell. Converting a column at a time avoids a row object and a lookup per
+    cell.
+    """
+    if not column_names:
+        return [()] * block.shape[0]
+    if isinstance(block, pa.Table):
+        # ``to_pylist`` calls ``as_py`` on each scalar, as ``ArrowRow`` does.
+        columns = [block.column(name).to_pylist() for name in column_names]
+    else:
+        columns = [_pandas_column_values(block[name]) for name in column_names]
+    return list(zip(*columns))
+
+
+def _pandas_column_values(column: "pd.Series") -> List[Any]:
+    """Return the values of ``column``, unwrapped as ``PandasRow`` unwraps them."""
+    from ray.data.extensions import TensorArrayElement
+
+    if isinstance(column.dtype, np.dtype) and column.dtype.kind in "biuf":
+        # ``ndarray.tolist`` returns the same Python scalars as ``.item()``.
+        return column.to_numpy().tolist()
+
+    values = []
+    # Iterating the backing array yields what ``.iloc[i]`` returns. Converting
+    # through Arrow, or ``Series.tolist``, would change some values, such as
+    # ``NaT`` and NumPy scalars in object columns.
+    for value in column.array:
+        if isinstance(value, TensorArrayElement):
+            value = value.to_numpy()
+        elif isinstance(value, np.generic):
+            value = value.item()
+        values.append(value)
+    return values
 
 
 class SQLDatasink(Datasink[Optional[List[str]]]):
@@ -59,16 +102,15 @@ class SQLDatasink(Datasink[Optional[List[str]]]):
                     # one order per task, and only if the order wasn't known.
                     self._validate_columns(expected=column_names, actual=actual)
 
-                values = []
-                for row in block_accessor.iter_rows(public_row_format=False):
-                    values.append(tuple(row[name] for name in column_names))
-                    assert len(values) <= self.batch_size, len(values)
-                    if len(values) == self.batch_size:
-                        cursor.executemany(self.sql, values)
-                        values = []
-
-                if values:
-                    cursor.executemany(self.sql, values)
+                num_rows = block_accessor.num_rows()
+                for start in range(0, num_rows, self.batch_size):
+                    end = min(start + self.batch_size, num_rows)
+                    cursor.executemany(
+                        self.sql,
+                        _rows_from_columns(
+                            block_accessor.slice(start, end), column_names
+                        ),
+                    )
 
         return column_names if self.column_names is None else None
 
